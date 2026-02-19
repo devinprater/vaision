@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Vaision</string>
+    <string name="service_description">On-device visual-to-screen reader bridge using Gemini Nano.</string>
+</resources>
