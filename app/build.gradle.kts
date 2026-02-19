@@ -42,4 +42,8 @@ dependencies {
 
     // ML Kit GenAI Prompt API (Gemini Nano on-device via AICore)
     implementation("com.google.mlkit:genai-prompt:1.0.0-beta1")
+
+    // MediaPipe LLM Inference API (Gemma fallback when Prompt API is unavailable)
+    implementation("com.google.mediapipe:tasks-genai:0.10.32")
+    implementation("com.google.mediapipe:tasks-core:0.10.32")
 }

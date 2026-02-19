@@ -26,6 +26,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.genai.llminference.GraphOptions
+import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.common.GenAiException
@@ -46,6 +50,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.collect
+import java.io.File
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.max
@@ -65,6 +70,9 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
     private var lastFrameHash: Int? = null
     private var lastGenAiUnavailableReason: String? = null
+    private var activeModelBackend: ModelBackend = ModelBackend.AICORE
+    private var gemmaInference: LlmInference? = null
+    private var activeGemmaModelPath: String? = null
 
     private lateinit var windowManager: WindowManager
 
@@ -103,6 +111,8 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         stopBridge(announce = false)
         unregisterAccessibilityButtonCallback()
         generativeModel.close()
+        gemmaInference?.close()
+        gemmaInference = null
         tts?.shutdown()
         tts = null
         serviceScope.cancel()
@@ -148,7 +158,7 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
 
         bridgeJob = serviceScope.launch {
             try {
-                if (!ensureModelAvailable()) {
+                if (!initializeModelBackend()) {
                     failAndStop(buildUnavailableSpeechMessage())
                     return@launch
                 }
@@ -214,11 +224,23 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
                     failAndStop("Gemini Nano blocked while app is backgrounded. Visual bridge stopped.")
                     return
                 }
+                if (activeModelBackend == ModelBackend.AICORE && shouldFallbackToGemma(exception)) {
+                    val switched = initializeGemmaFallback("AICore runtime failure ${exception.errorCode}")
+                    if (switched) {
+                        continue
+                    }
+                }
                 delay(INFERENCE_RETRY_DELAY_MS)
                 continue
             } catch (t: Throwable) {
                 modelBitmap.recycle()
                 Log.e(LOG_TAG, "Gemini generateContent failed", t)
+                if (activeModelBackend == ModelBackend.AICORE && shouldFallbackToGemma(t)) {
+                    val switched = initializeGemmaFallback("AICore runtime failure")
+                    if (switched) {
+                        continue
+                    }
+                }
                 delay(INFERENCE_RETRY_DELAY_MS)
                 continue
             }
@@ -247,7 +269,94 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         }
     }
 
-    private suspend fun ensureModelAvailable(): Boolean {
+    private suspend fun initializeModelBackend(): Boolean {
+        if (ensureAICoreModelAvailable()) {
+            activeModelBackend = ModelBackend.AICORE
+            Log.i(LOG_TAG, "Using AICore Prompt model backend")
+            return true
+        }
+        return initializeGemmaFallback("AICore Prompt unavailable")
+    }
+
+    private suspend fun initializeGemmaFallback(trigger: String): Boolean {
+        val modelPath = resolveGemmaModelPath()
+        if (modelPath == null) {
+            lastGenAiUnavailableReason =
+                "AICore Prompt is unavailable and no Gemma model was found. " +
+                    "Place gemma-3n-e2b-it-int4.task in $GEMMA_PRIMARY_MODEL_DIR_HINT"
+            Log.w(LOG_TAG, "Gemma fallback not initialized: model path missing after $trigger")
+            return false
+        }
+
+        return try {
+            val inference = createGemmaInference(modelPath)
+            gemmaInference?.close()
+            gemmaInference = inference
+            activeGemmaModelPath = modelPath
+            activeModelBackend = ModelBackend.GEMMA3N
+            lastGenAiUnavailableReason = null
+            Log.i(LOG_TAG, "Using Gemma3n fallback backend at modelPath=$modelPath (trigger=$trigger)")
+            true
+        } catch (t: Throwable) {
+            Log.e(LOG_TAG, "Gemma fallback initialization failed", t)
+            lastGenAiUnavailableReason =
+                "AICore Prompt is unavailable and Gemma fallback initialization failed. ${t.message.orEmpty()}"
+            false
+        }
+    }
+
+    private fun createGemmaInference(modelPath: String): LlmInference {
+        val optionsBuilder = LlmInference.LlmInferenceOptions.builder()
+            .setModelPath(modelPath)
+            .setMaxTokens(GEMMA_MAX_TOKENS)
+            .setMaxNumImages(1)
+            .setMaxTopK(1)
+        return try {
+            val gpuOptions = optionsBuilder
+                .setPreferredBackend(LlmInference.Backend.GPU)
+                .build()
+            LlmInference.createFromOptions(this, gpuOptions)
+        } catch (gpuError: Throwable) {
+            Log.w(LOG_TAG, "Gemma GPU backend failed, retrying on CPU", gpuError)
+            val cpuOptions = LlmInference.LlmInferenceOptions.builder()
+                .setModelPath(modelPath)
+                .setMaxTokens(GEMMA_MAX_TOKENS)
+                .setMaxNumImages(1)
+                .setMaxTopK(1)
+                .setPreferredBackend(LlmInference.Backend.CPU)
+                .build()
+            LlmInference.createFromOptions(this, cpuOptions)
+        }
+    }
+
+    private fun resolveGemmaModelPath(): String? {
+        for (candidate in gemmaModelCandidates()) {
+            if (candidate.isFile && candidate.canRead()) {
+                return candidate.absolutePath
+            }
+        }
+        return null
+    }
+
+    private fun gemmaModelCandidates(): List<File> {
+        val names = listOf(
+            "gemma-3n-e2b-it-int4.task",
+            "gemma-3n-E2B-it-int4.task",
+            "gemma-3n-e4b-it-int4.task",
+        )
+        val candidates = mutableListOf<File>()
+        val appInternal = File(filesDir, "models")
+        val appExternal = getExternalFilesDir(null)?.let { File(it, "models") }
+        for (name in names) {
+            candidates.add(File(appInternal, name))
+            if (appExternal != null) {
+                candidates.add(File(appExternal, name))
+            }
+        }
+        return candidates
+    }
+
+    private suspend fun ensureAICoreModelAvailable(): Boolean {
         return try {
             val status = generativeModel.checkStatus()
             Log.i(LOG_TAG, "Gemini checkStatus result=$status")
@@ -266,13 +375,13 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
                             true
                         } else {
                             lastGenAiUnavailableReason =
-                                "Model download completed but status is ${statusName(postDownloadStatus)}."
+                                "AI Core download completed but status is ${statusName(postDownloadStatus)}."
                             false
                         }
                     } else {
                         if (lastGenAiUnavailableReason == null) {
                             lastGenAiUnavailableReason =
-                                "Model files are not downloaded yet. Open AI Core settings and download on-device AI features."
+                                "AI Core model files are not downloaded yet."
                         }
                         false
                     }
@@ -406,7 +515,15 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
     }
 
     private suspend fun requestElementsJson(bitmap: Bitmap, nodeSnapshot: NodeSnapshot): String {
-        val prompt = TextPart(buildGeminiPrompt(nodeSnapshot))
+        val prompt = buildModelPrompt(nodeSnapshot)
+        return when (activeModelBackend) {
+            ModelBackend.AICORE -> requestElementsFromAICore(bitmap, prompt)
+            ModelBackend.GEMMA3N -> requestElementsFromGemma(bitmap, prompt)
+        }
+    }
+
+    private suspend fun requestElementsFromAICore(bitmap: Bitmap, promptText: String): String {
+        val prompt = TextPart(promptText)
         val image = ImagePart(bitmap)
 
         val builder = GenerateContentRequest.Builder(image, prompt)
@@ -419,6 +536,39 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         val response = generativeModel.generateContent(request)
         val text = response.candidates.firstOrNull()?.text?.trim().orEmpty()
         return stripMarkdownCodeFence(text)
+    }
+
+    private suspend fun requestElementsFromGemma(bitmap: Bitmap, promptText: String): String {
+        val inference = gemmaInference
+            ?: throw IllegalStateException("Gemma fallback selected but not initialized.")
+
+        return withContext(Dispatchers.Default) {
+            val graphOptions = GraphOptions.builder()
+                .setEnableVisionModality(true)
+                .setEnableAudioModality(false)
+                .setIncludeTokenCostCalculator(false)
+                .build()
+            val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                .setTopK(1)
+                .setTopP(1.0f)
+                .setTemperature(0.0f)
+                .setGraphOptions(graphOptions)
+                .build()
+            val session = LlmInferenceSession.createFromOptions(inference, sessionOptions)
+            try {
+                val mpImage = BitmapImageBuilder(bitmap).build()
+                try {
+                    session.addImage(mpImage)
+                } finally {
+                    mpImage.close()
+                }
+                session.addQueryChunk(promptText)
+                val response = session.generateResponse().trim()
+                stripMarkdownCodeFence(response)
+            } finally {
+                session.close()
+            }
+        }
     }
 
     private fun captureNodeSnapshot(): NodeSnapshot {
@@ -802,17 +952,31 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
 
     private fun buildUnavailableSpeechMessage(): String {
         val reason = lastGenAiUnavailableReason
+        val setup = "Update Android AI Core. For fallback, push gemma-3n model to $GEMMA_PRIMARY_MODEL_DIR_HINT"
         return if (reason.isNullOrBlank()) {
-            "Gemini Nano unavailable. Update Android AI Core in Play Store, then open AI Core settings to download on-device features. Visual bridge stopped."
+            "No compatible on-device model available. $setup. Visual bridge stopped."
         } else {
-            "Gemini Nano unavailable. $reason Update Android AI Core in Play Store, then open AI Core settings to download on-device features. Visual bridge stopped."
+            "$reason $setup. Visual bridge stopped."
         }
+    }
+
+    private fun shouldFallbackToGemma(t: Throwable): Boolean {
+        if (t is GenAiException) {
+            return t.errorCode == 606 ||
+                t.errorCode == GenAiException.ErrorCode.NOT_AVAILABLE ||
+                t.errorCode == GenAiException.ErrorCode.NEEDS_SYSTEM_UPDATE ||
+                t.errorCode == GenAiException.ErrorCode.AICORE_INCOMPATIBLE
+        }
+        val message = t.message.orEmpty().lowercase(Locale.US)
+        return message.contains("feature_not_found") ||
+            message.contains("aicore") ||
+            message.contains("not available")
     }
 
     private fun availabilityReasonFromThrowable(t: Throwable): String {
         if (t is GenAiException) {
             if (t.errorCode == 606) {
-                return "AI Core feature missing, error 606 feature not found."
+                return "AI Core feature missing (error 606 feature not found)."
             }
             if (t.errorCode == GenAiException.ErrorCode.NEEDS_SYSTEM_UPDATE) {
                 return "AI Core requires a system update."
@@ -846,7 +1010,7 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         return cleaned
     }
 
-    private fun buildGeminiPrompt(nodeSnapshot: NodeSnapshot): String {
+    private fun buildModelPrompt(nodeSnapshot: NodeSnapshot): String {
         val screenBounds = windowManager.currentWindowMetrics.bounds
         val screenWidth = screenBounds.width().coerceAtLeast(1)
         val screenHeight = screenBounds.height().coerceAtLeast(1)
@@ -868,7 +1032,7 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
             .ifEmpty { "- none" }
 
         return """
-            $GEMINI_PROMPT_BASE
+            $MODEL_PROMPT_BASE
             Use the provided accessibility node tree as ground truth where present.
             Do not return elements that already have useful accessibility labels in the ground truth list.
             Prioritize:
@@ -908,6 +1072,11 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         val unlabeled: List<GroundTruthNode>,
     )
 
+    private enum class ModelBackend {
+        AICORE,
+        GEMMA3N,
+    }
+
     private companion object {
         private const val LOG_TAG = "VaisionBridge"
         private const val MODEL_MAX_DIMENSION_PX = 1080
@@ -920,11 +1089,14 @@ class VisualBridgeAccessibilityService : AccessibilityService(), TextToSpeech.On
         private const val TAP_DURATION_MS = 24L
         private const val DOWNLOAD_WAIT_TIMEOUT_MS = 120_000L
         private const val DOWNLOAD_POLL_INTERVAL_MS = 1_500L
+        private const val GEMMA_MAX_TOKENS = 1024
+        private const val GEMMA_PRIMARY_MODEL_DIR_HINT =
+            "/sdcard/Android/data/com.example.vaision/files/models/"
         private const val MAX_GROUND_TRUTH_NODES_IN_PROMPT = 60
         private const val GROUND_TRUTH_REDUNDANT_OVERLAP = 0.55f
         private const val MODEL_DUPLICATE_OVERLAP = 0.80f
 
-        private const val GEMINI_PROMPT_BASE = """
+        private const val MODEL_PROMPT_BASE = """
             You are a visual accessibility parser for Android screenshots.
             When describing visual content, be as descriptive as possible, without adding any fluff or summarizing.
             Return only a strict JSON array with no markdown and no extra text.
